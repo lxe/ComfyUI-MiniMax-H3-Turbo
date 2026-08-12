@@ -1,4 +1,6 @@
 __pycache__/
 *.pyc
+.pytest_cache/
+.ruff_cache/
 *.safetensors
 !h3_silu_temb_grid.safetensors

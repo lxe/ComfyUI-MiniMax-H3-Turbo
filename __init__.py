@@ -188,16 +188,29 @@ def _unique_t(timestep, shift_v, shift_a, payload):
     the injected adaln delta carries one row per unique t, so the set built here
     must dedup and sort to exactly the rows the model builds — same float32
     tensor arithmetic (a float64 recompute can disagree on t_v == t_a collapse),
-    same conditioning rows: visual cond (keyframes / image refs) pins near 1,
-    and an audio ref adds its own max(t_a, aug) row."""
+    same conditioning rows: visual conditioning pins near 1, and audio
+    conditioning adds its own max(t_a, aug) row."""
     sigma_v = (timestep.flatten()[0] / 1000.0).float().clamp(min=1e-6)
     t_v = float(1.0 - sigma_v)
     t_a = float(1.0 - _time_shift_sigma(sigma_v, shift_v, shift_a))
     s = {t_v, t_a}
+
+    keyframes = payload.get("keyframes") or ()
     refs = payload.get("refs") or ()
-    if payload.get("keyframes") or any(r.get("kind") == "image" for r in refs):
+    if "cond_video_latents" in payload:
+        has_vis_cond = bool(payload["cond_video_latents"])
+    else:
+        has_vis_cond = any(item.get("latent") is not None
+                           for group in (keyframes, refs) for item in group)
+    if "cond_audio_latents" in payload:
+        has_audio_cond = bool(payload["cond_audio_latents"])
+    else:
+        has_audio_cond = any(item.get("audio_latent") is not None
+                             for group in (keyframes, refs) for item in group)
+
+    if has_vis_cond:
         s.add(max(t_v, float(payload.get("visual_cond_noise_aug", 0.999))))
-    if any(r.get("kind") == "audio" and r.get("ref_audio_t", 0) > 0 for r in refs):
+    if has_audio_cond:
         s.add(max(t_a, float(payload.get("audio_cond_noise_aug", 1.0))))
     return sorted(s)
 
@@ -381,7 +394,7 @@ def _inject_adaln_egrid(new_model, dm, lora, adaln, strength):
     neither a bypass adapter nor a merged weight patch. Re-inject it at run time —
     a shared silu(t_emb) interpolated from the bundled E-grid each forward, plus a
     forward-attribute patch on each adaln projection that adds B @ A @ silu(t_emb)
-    (see _make_adaln_forward). Peak memory is negligible (M <= 3 rows), so this is
+    (see _make_adaln_forward). Peak memory is negligible (M <= 4 rows), so this is
     identical in both the bypass and low_vram modes."""
     E = _egrid()
     shared = {"silu_temb": None}
