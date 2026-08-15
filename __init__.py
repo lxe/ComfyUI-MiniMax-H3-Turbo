@@ -15,6 +15,7 @@ audio. Either way it drops into the same workflow slot.
 
 import math
 import os
+import time
 
 import torch
 import torch.nn.functional as F
@@ -22,6 +23,7 @@ from tqdm.auto import trange
 
 import comfy.samplers
 import comfy.model_sampling
+import comfy.nested_tensor
 import comfy.lora
 import comfy.weight_adapter
 import comfy.utils
@@ -289,6 +291,91 @@ class MiniMaxH3TurboSampler:
 
     def get_sampler(self):
         return (comfy.samplers.KSAMPLER(_turbo_sampler),)
+
+
+class MiniMaxH3AddNoise:
+    """Add noise to H3's packed video/audio NestedTensor latent.
+
+    ComfyUI's stock AddNoise node assumes ``latent["samples"]`` is a regular
+    torch.Tensor and calls torch.count_nonzero/nan_to_num on the container.
+    MiniMax H3 instead carries video and audio as a NestedTensor pair. Apply the
+    model's normal noise scaling stream by stream, while retaining H3's
+    process_latent_in/out audio scaling around the packed latent.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {
+            "model": ("MODEL",),
+            "noise": ("NOISE",),
+            "sigmas": ("SIGMAS",),
+            "latent_image": ("LATENT",),
+        }}
+
+    RETURN_TYPES = ("LATENT",)
+    FUNCTION = "add_noise"
+    CATEGORY = "MiniMaxH3Turbo"
+    DESCRIPTION = ("NestedTensor-safe AddNoise for MiniMax H3 packed video/audio "
+                   "latents. Use the same sigma schedule for this node and the "
+                   "following second-pass sampler.")
+
+    def add_noise(self, model, noise, sigmas, latent_image):
+        if len(sigmas) == 0:
+            return (latent_image,)
+
+        started = time.perf_counter()
+        latent = latent_image
+        samples = latent["samples"]
+        generated = noise.generate_noise(latent)
+
+        model_sampling = model.get_model_object("model_sampling")
+        process_latent_in = model.get_model_object("process_latent_in")
+        process_latent_out = model.get_model_object("process_latent_out")
+        scale = torch.abs(sigmas[0] - sigmas[-1]) if len(sigmas) > 1 else sigmas[0]
+
+        is_nested = getattr(samples, "is_nested", False)
+        streams = samples.unbind() if is_nested else [samples]
+        has_signal = any(bool(torch.count_nonzero(stream)) for stream in streams)
+        if has_signal:
+            samples = process_latent_in(samples)
+
+        if is_nested:
+            sample_streams = samples.unbind()
+            noise_streams = generated.unbind()
+            if len(sample_streams) != len(noise_streams):
+                raise ValueError(
+                    "H3 latent/noise stream mismatch: "
+                    f"{len(sample_streams)} latent streams, "
+                    f"{len(noise_streams)} noise streams."
+                )
+            generated = comfy.nested_tensor.NestedTensor([
+                model_sampling.noise_scaling(scale, noise_stream, sample_stream)
+                for noise_stream, sample_stream in zip(noise_streams, sample_streams)
+            ])
+        else:
+            generated = model_sampling.noise_scaling(scale, generated, samples)
+
+        generated = process_latent_out(generated)
+        if getattr(generated, "is_nested", False):
+            generated = comfy.nested_tensor.NestedTensor([
+                torch.nan_to_num(stream, nan=0.0, posinf=0.0, neginf=0.0)
+                for stream in generated.unbind()
+            ])
+            stream_count = len(generated.unbind())
+        else:
+            generated = torch.nan_to_num(
+                generated, nan=0.0, posinf=0.0, neginf=0.0
+            )
+            stream_count = 1
+
+        out = latent.copy()
+        out["samples"] = generated
+        print(
+            f"[MiniMaxH3AddNoise] sigma={float(scale):.4f} "
+            f"streams={stream_count} elapsed={time.perf_counter() - started:.3f}s",
+            flush=True,
+        )
+        return (out,)
 
 
 class _FrugalLoRA(comfy.weight_adapter.LoRAAdapter):
@@ -559,8 +646,10 @@ class MiniMaxH3TurboLoRA:
 NODE_CLASS_MAPPINGS = {
     "MiniMaxH3TurboLoRA": MiniMaxH3TurboLoRA,
     "MiniMaxH3TurboSampler": MiniMaxH3TurboSampler,
+    "MiniMaxH3AddNoise": MiniMaxH3AddNoise,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
     "MiniMaxH3TurboLoRA": "MiniMax-H3 Turbo LoRA",
     "MiniMaxH3TurboSampler": "MiniMax-H3 Turbo Sampler (4-step)",
+    "MiniMaxH3AddNoise": "MiniMax-H3 Add Noise",
 }
